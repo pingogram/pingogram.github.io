@@ -1,0 +1,52 @@
+name: Publish tested Windows builds
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "27 * * * *"
+  push:
+    branches: [main]
+    paths: [".github/workflows/windows.yml"]
+
+permissions:
+  contents: write
+
+concurrency: windows-publication
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: rachimanna/PingoGram
+    steps:
+      - name: Mirror a verified ZIP, then update the Windows feed
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --repo "$SOURCE" --limit 100 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' | grep -E '^windows-[0-9]+$' | sort -V | tail -1 || true)
+          [[ "$tag" =~ ^windows-[0-9]+$ ]] || exit 0
+          build=${tag#windows-}
+          if gh release view windows-feed -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download windows-feed -R "$GITHUB_REPOSITORY" -p windows.json
+            old=$(jq -er '.build | numbers' windows.json)
+            if (( old >= build )); then exit 0; fi
+          fi
+          zip=PingoGram-Windows.zip
+          gh release download "$tag" -R "$SOURCE" -p "$zip" -p SHA256SUMS
+          sum=$(sha256sum "$zip" | cut -d' ' -f1)
+          test "$(cat SHA256SUMS)" = "$sum  $zip"
+          unzip -tq "$zip"
+          unzip -Z1 "$zip" > files.txt
+          grep -Fxq PingoGram.exe files.txt
+          grep -Fxq pingo_core.dll files.txt
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" "$zip" SHA256SUMS -R "$GITHUB_REPOSITORY" --latest=false --title "PingoGram Windows $build" --notes "Windows x64"
+          fi
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$zip" -D verify
+          cmp "$zip" "verify/$zip"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$zip"
+          jq -n --argjson build "$build" --arg file "$url" --arg sha256 "$sum" '{build:$build,file:$file,sha256:$sha256,news:{added:[],fixed:[]}}' > windows.json
+          if gh release view windows-feed -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload windows-feed windows.json -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create windows-feed windows.json -R "$GITHUB_REPOSITORY" --latest=false --title "Windows updates" --notes "PingoGram Windows"
+          fi
